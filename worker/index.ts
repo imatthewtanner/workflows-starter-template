@@ -1,6 +1,14 @@
 // Export the Workflow and Durable Object classes
 export { MyWorkflow } from "./workflow";
 export { WorkflowStatusDO } from "./durable-object";
+import {
+	authorizeRequest,
+	readApprovalEvent,
+	rejectRequestBody,
+	RequestError,
+	type SecurityBindings,
+	validateInstanceId,
+} from "./security";
 
 /**
  * Main Worker fetch handler
@@ -14,10 +22,14 @@ export { WorkflowStatusDO } from "./durable-object";
 export default {
 	async fetch(request: Request, env: Env): Promise<Response> {
 		const url = new URL(request.url);
+		const securityEnv = env as Env & SecurityBindings;
 
 		// API: Start a new workflow instance
 		if (url.pathname === "/api/workflow/start" && request.method === "POST") {
+			const authorizationError = await authorizeRequest(request, securityEnv);
+			if (authorizationError) return authorizationError;
 			try {
+				rejectRequestBody(request);
 				const instance = await env.MY_WORKFLOW.create({
 					params: {
 						timestamp: Date.now(),
@@ -28,7 +40,10 @@ export default {
 					instanceId: instance.id,
 					message: "Workflow started successfully",
 				});
-			} catch {
+			} catch (error) {
+				if (error instanceof RequestError) {
+					return Response.json({ error: error.message }, { status: error.status });
+				}
 				return Response.json(
 					{ error: "Failed to start workflow" },
 					{ status: 500 },
@@ -37,20 +52,22 @@ export default {
 		}
 
 		// API: Get workflow status
-		if (url.pathname.startsWith("/api/workflow/status/")) {
-			const instanceId = url.pathname.split("/").pop();
-			if (!instanceId) {
-				return Response.json(
-					{ error: "Instance ID required" },
-					{ status: 400 },
-				);
-			}
+		const statusMatch = url.pathname.match(
+			/^\/api\/workflow\/status\/([^/]+)$/,
+		);
+		if (statusMatch && request.method === "GET") {
+			const authorizationError = await authorizeRequest(request, securityEnv);
+			if (authorizationError) return authorizationError;
 
 			try {
+				const instanceId = validateInstanceId(statusMatch[1]);
 				const instance = await env.MY_WORKFLOW.get(instanceId);
 				const status = await instance.status();
 				return Response.json(status);
-			} catch {
+			} catch (error) {
+				if (error instanceof RequestError) {
+					return Response.json({ error: error.message }, { status: error.status });
+				}
 				return Response.json(
 					{ error: "Failed to get workflow status" },
 					{ status: 500 },
@@ -59,23 +76,16 @@ export default {
 		}
 
 		// API: Send event to workflow instance
-		if (
-			url.pathname.startsWith("/api/workflow/event/") &&
-			request.method === "POST"
-		) {
-			const instanceId = url.pathname.split("/").pop();
-			if (!instanceId) {
-				return Response.json(
-					{ error: "Instance ID required" },
-					{ status: 400 },
-				);
-			}
+		const eventMatch = url.pathname.match(
+			/^\/api\/workflow\/event\/([^/]+)$/,
+		);
+		if (eventMatch && request.method === "POST") {
+			const authorizationError = await authorizeRequest(request, securityEnv);
+			if (authorizationError) return authorizationError;
 
 			try {
-				const body = (await request.json()) as {
-					approved: boolean;
-					comment?: string;
-				};
+				const instanceId = validateInstanceId(eventMatch[1]);
+				const body = await readApprovalEvent(request);
 				const instance = await env.MY_WORKFLOW.get(instanceId);
 
 				await instance.sendEvent({
@@ -87,7 +97,10 @@ export default {
 					success: true,
 					message: "Event sent successfully",
 				});
-			} catch {
+			} catch (error) {
+				if (error instanceof RequestError) {
+					return Response.json({ error: error.message }, { status: error.status });
+				}
 				return Response.json(
 					{ error: "Failed to send event" },
 					{ status: 500 },
@@ -97,12 +110,13 @@ export default {
 
 		// WebSocket: Connect to workflow status updates
 		if (url.pathname === "/ws") {
+			const authorizationError = await authorizeRequest(
+				request,
+				securityEnv,
+				true,
+			);
+			if (authorizationError) return authorizationError;
 			const instanceId = url.searchParams.get("instanceId");
-			if (!instanceId) {
-				return new Response("instanceId query parameter required", {
-					status: 400,
-				});
-			}
 
 			const upgradeHeader = request.headers.get("Upgrade");
 			if (upgradeHeader !== "websocket") {
@@ -110,14 +124,34 @@ export default {
 			}
 
 			try {
-				const doId = env.WORKFLOW_STATUS.idFromName(instanceId);
+				const validatedInstanceId = validateInstanceId(instanceId ?? undefined);
+				const doId = env.WORKFLOW_STATUS.idFromName(validatedInstanceId);
 				const stub = env.WORKFLOW_STATUS.get(doId);
 				return stub.fetch(request);
-			} catch {
+			} catch (error) {
+				if (error instanceof RequestError) {
+					return new Response(error.message, { status: error.status });
+				}
 				return new Response("Failed to establish WebSocket connection", {
 					status: 500,
 				});
 			}
+		}
+
+		if (
+			url.pathname === "/api/workflow/start" ||
+			statusMatch ||
+			eventMatch
+		) {
+			return Response.json(
+				{ error: "Method not allowed" },
+				{
+					status: 405,
+					headers: {
+						Allow: url.pathname === "/api/workflow/start" ? "POST" : statusMatch ? "GET" : "POST",
+					},
+				},
+			);
 		}
 
 		return Response.json({ error: "Not Found" }, { status: 404 });

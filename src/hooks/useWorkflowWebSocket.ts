@@ -5,6 +5,7 @@ import type {
 	StepStatus,
 } from "../types";
 import { WORKFLOW_STEPS } from "../types";
+import { webSocketProtocols } from "../api";
 
 type Action =
 	| { type: "CONNECTED" }
@@ -59,7 +60,10 @@ export function useWorkflowWebSocket(instanceId: string | null): WorkflowState {
 		const protocol = window.location.protocol === "https:" ? "wss:" : "ws:";
 		const wsUrl = `${protocol}//${window.location.host}/ws?instanceId=${instanceId}`;
 
-		const ws = new WebSocket(wsUrl);
+		const protocols = webSocketProtocols();
+		const ws = protocols.length
+			? new WebSocket(wsUrl, protocols)
+			: new WebSocket(wsUrl);
 
 		ws.onopen = () => {
 			dispatch({ type: "CONNECTED" });

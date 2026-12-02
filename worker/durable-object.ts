@@ -1,4 +1,5 @@
 import { DurableObject } from "cloudflare:workers";
+import { selectedWebSocketProtocol } from "./security";
 
 /**
  * WorkflowStatusDO - Durable Object for managing workflow state and WebSocket connections
@@ -58,7 +59,14 @@ export class WorkflowStatusDO extends DurableObject {
 			// Send current state immediately upon connection
 			server.send(JSON.stringify(this.getStateMessage()));
 
-			return new Response(null, { status: 101, webSocket: client });
+			const protocol = selectedWebSocketProtocol(request);
+			return new Response(null, {
+				status: 101,
+				webSocket: client,
+				...(protocol
+					? { headers: { "Sec-WebSocket-Protocol": protocol } }
+					: {}),
+			});
 		}
 
 		return new Response("Expected WebSocket", { status: 400 });
